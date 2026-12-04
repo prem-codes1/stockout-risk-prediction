@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+sqlalchemy
+pymysql
+cryptography
+httpx
+python-dotenv
+pandas
+numpy
+scikit-learn
+openpyxl
