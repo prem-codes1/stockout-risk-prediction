@@ -44,37 +44,50 @@ class RateLimiter:
 
 
 def build_explanation_prompt(data: dict) -> str:
-    history = [w.get("demand", 0) for w in (data.get("history") or [])][-12:]
-    history_text = ", ".join(str(h) for h in history)
+    raw_hist = data.get("history") or []
+    history = [w.get("demand", 0) for w in raw_hist][-12:]
+    history_text = ", ".join(str(h) for h in history) or "0"
+    active_weeks = [w.get("demand", 0) for w in raw_hist if (w.get("demand") or 0) > 0]
     f = data["features"]
-    trend = f["rolling_mean_4"] - f["rolling_mean_8"]
+    trend = f.get("rolling_mean_4", 0) - f.get("rolling_mean_8", 0)
     trend_direction = "rising" if trend > 5 else "falling" if trend < -5 else "stable"
-    cv = f["rolling_std_4"] / f["rolling_mean_4"] if f["rolling_mean_4"] > 0 else 0
+    mean4 = f.get("rolling_mean_4", 0) or 0
+    cv = (f.get("rolling_std_4", 0) / mean4) if mean4 > 0 else 0
     volatility = "high" if cv > 0.5 else "moderate" if cv > 0.25 else "low"
-    return f"""You are a supply chain analyst. Explain this demand forecast in plain English for a warehouse manager.
+    predicted = float(data.get("predictedDemand") or 0)
+    stock = float(data.get("currentStock") or 0)
+    shortage = max(0.0, predicted - stock)
+    coverage_weeks = (stock / predicted) if predicted > 0 else float("inf")
+    coverage_text = f"{coverage_weeks:.1f} weeks" if predicted > 0 else "N/A (0 forecast)"
+    suggested_order = data.get("suggestedOrder")
+    suggested_line = f"\nSUGGESTED REORDER: {suggested_order} units" if suggested_order is not None else ""
+    return f"""You are a supply chain analyst. Explain this demand forecast in plain English for a warehouse manager using the exact product and stock numbers below.
 
 PRODUCT: {data['productName']} ({data['code']})
 FORECAST WEEK: {data['nextWeek']}
-PREDICTED DEMAND: {data['predictedDemand']:.1f} units
-CURRENT STOCK: {data['currentStock']} units
-RISK LEVEL: {data['risk']}
+PREDICTED DEMAND: {predicted:.1f} units
+CURRENT STOCK: {stock:.0f} units
+SHORTAGE AT CURRENT STOCK: {shortage:.1f} units
+STOCK COVERAGE: {coverage_text}
+RISK LEVEL: {data['risk']}{suggested_line}
 
 KEY METRICS:
-- Recent 4-week average: {f['rolling_mean_4']:.1f} units (trend: {trend_direction})
-- 8-week baseline average: {f['rolling_mean_8']:.1f} units
-- Demand volatility: {volatility} (4-week std dev: {f['rolling_std_4']:.1f})
-- Last 4 weeks actual: {f['lag_4']}, {f['lag_3']}, {f['lag_2']}, {f['lag_1']}
-- Current unit price: ${f['UnitPrice']:.2f}
-- Seasonality: Month {f['month']}, ISO Week {f['week_of_year']}
+- Recent 4-week average: {mean4:.1f} units (trend: {trend_direction})
+- 8-week baseline average: {f.get('rolling_mean_8', 0):.1f} units
+- Demand volatility: {volatility} (4-week std dev: {f.get('rolling_std_4', 0):.1f})
+- Last 4 weeks actual: {f.get('lag_4', 0)}, {f.get('lag_3', 0)}, {f.get('lag_2', 0)}, {f.get('lag_1', 0)}
+- Active sales weeks recorded: {len(active_weeks)} of {len(raw_hist)} weeks (peak: {max(active_weeks) if active_weeks else 0:.0f} units)
+- Current unit price: ${float(f.get('UnitPrice') or 0):.2f}
+- Seasonality: Month {f.get('month', 1)}, ISO Week {f.get('week_of_year', 1)}
 
-RECENT HISTORY (12 weeks): {history_text} units
+RECENT HISTORY (up to 12 weeks): {history_text} units
 
 INSTRUCTIONS:
-- Write 3-4 sentences maximum
-- Focus on actionable insights: why this forecast, what to watch
+- Write 3-4 sentences maximum in the summary, referencing the exact product name, predicted demand, and current stock/risk
+- Focus on actionable insights: why this forecast, what to watch, and whether stock is sufficient
 - Avoid technical ML jargon (no "features", "model", "trees")
-- Be specific about drivers (price, seasonality, trend, volatility)
-- Mention risk context if stock is low
+- Be specific about drivers (recent order spikes, price, seasonality, trend, volatility)
+- Mention risk context and reorder urgency if stock is below or close to forecast
 
 OUTPUT FORMAT (JSON only, no markdown):
 {{
@@ -134,8 +147,14 @@ class GeminiService:
         import httpx
         url = API_URL.format(model=self.model_name)
         with httpx.Client(timeout=30) as client:
-            response = client.post(url, headers={"x-goog-api-key": self.api_key},
-                                   json={"contents": [{"parts": [{"text": prompt}]}]})
+            response = client.post(
+                url,
+                headers={"x-goog-api-key": self.api_key},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
+                },
+            )
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
         body = response.json()

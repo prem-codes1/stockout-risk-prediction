@@ -183,11 +183,11 @@ def gemini_health():
 @app.post("/explain")
 def explain(body: dict = Body(default_factory=dict)):
     product = body.get("product")
-    forecast = body.get("forecast")
+    forecast = body.get("forecast") or {}
     features = body.get("features")
     history_rows = body.get("history")
-    if not product or not forecast or not features or not history_rows:
-        return JSONResponse(status_code=400, content={"error": "Missing required fields: product, forecast, features, history"})
+    if not product:
+        return JSONResponse(status_code=400, content={"error": "Missing required field: product"})
     if isinstance(product, dict):
         product = product.get("code") or product.get("stock_code") or product
     typed = str(product)
@@ -195,12 +195,44 @@ def explain(body: dict = Body(default_factory=dict)):
     if resolved["status"] != "found":
         return JSONResponse(status_code=404, content={"error": f"Product not found: {typed}"})
     code = resolved["code"]
+
+    if not history_rows:
+        db_rows = store.get_history_rows(code)
+        history_rows = [{"week": _date(r["week"]), "demand": r["demand"], "unit_price": r["unit_price"]} for r in db_rows]
+    if not features and history_rows:
+        recent = history_rows[-8:]
+        d = [float(w.get("demand") or 0) for w in recent]
+        last4 = d[-4:]
+        mean4 = sum(last4) / max(len(last4), 1)
+        std4 = (sum((x - mean4) ** 2 for x in last4) / max(len(last4) - 1, 1)) ** 0.5 if len(last4) > 1 else 0.0
+        features = {
+            "lag_1": d[-1] if len(d) >= 1 else 0,
+            "lag_2": d[-2] if len(d) >= 2 else 0,
+            "lag_3": d[-3] if len(d) >= 3 else 0,
+            "lag_4": d[-4] if len(d) >= 4 else 0,
+            "rolling_mean_4": mean4,
+            "rolling_std_4": std4,
+            "rolling_mean_8": sum(d) / max(len(d), 1),
+            "UnitPrice": float(recent[-1].get("unit_price") or 0),
+            "month": 12,
+            "week_of_year": 49,
+        }
+    if not forecast or not features or not history_rows:
+        return JSONResponse(status_code=400, content={"error": "Missing required fields: product, forecast, features, history"})
+
+    predicted = float(forecast.get("predicted_demand") or 0)
+    stock = float(forecast.get("current_stock") if forecast.get("current_stock") is not None else 0)
+    metrics_doc = store.get_metrics() or {}
+    typical_err = float(metrics_doc.get("mae_model") or 0)
+    suggested_order = max(0, round(predicted + typical_err - stock))
+
     explanation = get_gemini().generate_explanation({
         "productName": store.get_product_name(code) or code,
         "code": code,
-        "predictedDemand": float(forecast.get("predicted_demand") or 0),
-        "currentStock": forecast.get("current_stock") if forecast.get("current_stock") is not None else 0,
+        "predictedDemand": predicted,
+        "currentStock": stock,
         "risk": forecast.get("risk") or "UNKNOWN",
+        "suggestedOrder": suggested_order,
         "features": features,
         "history": history_rows,
         "nextWeek": forecast.get("next_week") or "unknown",

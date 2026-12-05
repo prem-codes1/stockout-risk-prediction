@@ -646,7 +646,9 @@ async function toggleForecastDetails(button, productCode, productName, forecastD
 
   button.disabled = false;
   if (explanation) {
-    explanationCache.set(productCode, explanation);
+    if (explanation.source === 'gemini') {
+      explanationCache.set(productCode, explanation);
+    }
     container.replaceChildren(renderExplanation(explanation));
     button.textContent = '📊 Hide Forecast Details';
   } else {
@@ -675,9 +677,14 @@ function addExplainButton(data, weeks) {
         lag_2: weeks?.[weeks.length - 2]?.demand || 0,
         lag_3: weeks?.[weeks.length - 3]?.demand || 0,
         lag_4: weeks?.[weeks.length - 4]?.demand || 0,
-        rolling_mean_4: weeks ? weeks.slice(-4).reduce((s, w) => s + w.demand, 0) / 4 : 0,
-        rolling_mean_8: weeks ? weeks.slice(-8).reduce((s, w) => s + w.demand, 0) / Math.min(8, weeks.length) : 0,
-        rolling_std_4: weeks ? Math.sqrt(weeks.slice(-4).reduce((s, w) => s + Math.pow(w.demand - (weeks.slice(-4).reduce((a, b) => a + b.demand, 0) / 4), 2), 0) / 3) : 0,
+        rolling_mean_4: weeks && weeks.length ? weeks.slice(-4).reduce((s, w) => s + w.demand, 0) / Math.min(4, weeks.length) : 0,
+        rolling_mean_8: weeks && weeks.length ? weeks.slice(-8).reduce((s, w) => s + w.demand, 0) / Math.min(8, weeks.length) : 0,
+        rolling_std_4: (() => {
+          const last4 = weeks ? weeks.slice(-4) : [];
+          if (last4.length <= 1) return 0;
+          const m = last4.reduce((a, b) => a + b.demand, 0) / last4.length;
+          return Math.sqrt(last4.reduce((s, w) => s + Math.pow(w.demand - m, 2), 0) / (last4.length - 1));
+        })(),
         UnitPrice: weeks?.[weeks.length - 1]?.unit_price || 0,
         month: new Date(data.next_week).getMonth() + 1,
         week_of_year: Math.ceil((new Date(data.next_week).getTime() - new Date(new Date(data.next_week).getFullYear(), 0, 1).getTime()) / (7 * 24 * 60 * 60 * 1000)),
