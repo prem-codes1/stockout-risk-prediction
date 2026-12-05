@@ -88,37 +88,33 @@ def build_weekly_table(df):
                    .agg(Demand=("Quantity", "sum"), UnitPrice=("UnitPrice", "mean"))
                    .reset_index())
 
-    # Create a complete Cartesian grid of (every product x every Monday) so zero-sale weeks exist explicitly.
-    # If new data has a large (>180 day) gap from historical data (e.g. 2026 rows added to 2010-2011),
-    # preserve the historical dense grid and attach the new active weeks instead of dropping history.
+    # Build a dense Monday grid per contiguous era (splitting at >180-day gaps) and ONLY for
+    # products active in that era. This prevents a 2026 upload from adding 0-demand 2026 rows
+    # onto 2010-2011 products (which would zero out their lag_1 and predicted demand).
     distinct_weeks = np.sort(weekly["Week"].unique())
-    last_week = pd.Timestamp(distinct_weeks[-1])
-    first_week = pd.Timestamp(distinct_weeks[0])
-    if (last_week - first_week).days > WINDOW_WEEKS * 7:
-        diffs = pd.Series(distinct_weeks).diff().dt.days.fillna(0)
-        gap_positions = diffs[diffs > 180].index.tolist()
-        split_idx = gap_positions[-1] if gap_positions else len(distinct_weeks)
-        hist_weeks_raw = distinct_weeks[:split_idx]
-        recent_weeks = pd.DatetimeIndex(distinct_weeks[split_idx:])
-        if len(hist_weeks_raw) > 0:
-            h_last = pd.Timestamp(hist_weeks_raw[-1])
-            h_first = max(pd.Timestamp(hist_weeks_raw[0]), h_last - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
-            weeks = pd.date_range(h_first, h_last, freq="W-MON").union(recent_weeks)
-        else:
-            weeks = recent_weeks
-    else:
-        first_in_win = max(first_week, last_week - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
-        weeks = pd.date_range(first_in_win, last_week, freq="W-MON")
-    codes = sorted(weekly["StockCode"].unique())
-    grid = pd.MultiIndex.from_product([codes, weeks], names=["StockCode", "Week"]).to_frame(index=False)
+    diffs = pd.Series(distinct_weeks).diff().dt.days.fillna(0)
+    split_points = [0, *diffs[diffs > 180].index.tolist(), len(distinct_weeks)]
 
-    # Merge actual weekly sales onto the complete grid and fill missing weeks with 0 demand
-    table = grid.merge(weekly, on=["StockCode", "Week"], how="left")
-    table["Demand"] = table["Demand"].fillna(0.0)
+    era_tables = []
+    for i in range(len(split_points) - 1):
+        era_weeks = distinct_weeks[split_points[i]:split_points[i + 1]]
+        era_first = pd.Timestamp(era_weeks[0])
+        era_last = pd.Timestamp(era_weeks[-1])
+        first_in_win = max(era_first, era_last - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
+        grid_weeks = pd.date_range(first_in_win, era_last, freq="W-MON")
 
-    # Weeks with no sales keep the last known price (then the next known price)
-    table = table.sort_values(["StockCode", "Week"])
-    table["UnitPrice"] = table.groupby("StockCode")["UnitPrice"].transform(lambda s: s.ffill().bfill())
+        era_sales = weekly[(weekly["Week"] >= first_in_win) & (weekly["Week"] <= era_last)]
+        era_codes = sorted(era_sales["StockCode"].unique())
+        if not era_codes:
+            continue
+        grid = pd.MultiIndex.from_product([era_codes, grid_weeks], names=["StockCode", "Week"]).to_frame(index=False)
+        part = grid.merge(era_sales, on=["StockCode", "Week"], how="left")
+        part["Demand"] = part["Demand"].fillna(0.0)
+        part = part.sort_values(["StockCode", "Week"])
+        part["UnitPrice"] = part.groupby("StockCode")["UnitPrice"].transform(lambda s: s.ffill().bfill())
+        era_tables.append(part)
+
+    table = pd.concat(era_tables, ignore_index=True) if era_tables else weekly.iloc[0:0].copy()
     return table.reset_index(drop=True)
 
 

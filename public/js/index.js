@@ -59,12 +59,15 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
 
 // ---------- dashboard ----------
 function dashboardRows() {
-  // Products with stock entered, plus the 50 with the highest forecast
+  // When filtering by risk or searching, search across all products; otherwise show top 50 + manual stock
+  const useAll = state.filter !== 'all' || Boolean(state.tableQuery);
   const map = new Map();
   for (const f of state.forecasts) {
-    if (hasStock(f.code)) map.set(f.code, f);
+    if (useAll || hasStock(f.code)) map.set(f.code, f);
   }
-  for (const f of state.forecasts.slice(0, 50)) map.set(f.code, f);
+  if (!useAll) {
+    for (const f of state.forecasts.slice(0, 50)) map.set(f.code, f);
+  }
 
   let rows = [...map.values()].map((f) => {
     // Priority: manual entry > live stock > none
