@@ -6,6 +6,7 @@ Each sales line is identified by invoice number, product code and exact invoice 
 - An identical line is skipped.
 After each upload only the newest 2 years of sales are kept.
 """
+import gc
 import hashlib  # noqa: F401  (kept for compatibility)
 import json
 import math
@@ -25,7 +26,7 @@ from retrain import FEATURES, MIN_HISTORY_WEEKS, WINDOW_WEEKS, build_weekly_tabl
 COLUMNS = ["InvoiceNo", "StockCode", "Description", "Quantity", "InvoiceDate", "UnitPrice", "CustomerID", "Country"]
 KEY_COLUMNS = ["InvoiceNo", "StockCode", "InvoiceDate"]
 CHUNK_ROWS = 20000
-BATCH = 1000
+BATCH = 10000
 LOADED_MARKER = "sales_lines_loaded"
 FULL_DATA_MIN_ROWS = 100000  # an upload this large is treated as the full Online Retail data
 NOT_LOADED_MESSAGE = ("The full Online Retail data is not in the database yet. Upload the full "
@@ -175,25 +176,47 @@ def _ensure_original(progress) -> None:
     """Load the original Online Retail file once. Safe to repeat: existing lines are only updated if they changed."""
     if _marker_set() or not ORIGINAL_XLSX.exists():
         return
-    progress("First update: loading the original Online Retail data (this takes a while)...")
+    progress("First update: loading the original Online Retail data (this takes a while)...", stage="ingest", percent=14)
     added = 0
     for number, chunk in enumerate(read_chunks(ORIGINAL_XLSX), 1):
         new, _ = _store_lines(clean(chunk))
         added += new
-        progress(f"Loading the original data... part {number}")
-    progress(f"Original data loaded: {added:,} new rows.")
+        progress(f"Loading the original data... part {number}", stage="ingest", percent=min(42, 14 + number))
+    progress(f"Original data loaded: {added:,} new rows.", stage="ingest", percent=44)
     _set_marker()
 
 
-def _keep_only_window(progress) -> None:
-    """Keep only the newest 2 years of sales. Older lines are deleted, with any product that has no sales left."""
+MIN_RETAINED_WEEKS = 12
+MAX_GAP_DAYS = 180
+
+
+def _keep_only_window(progress, prev_max=None) -> None:
+    """Keep only the newest 2 years of sales, unless doing so would wipe out historical data."""
     newest = db.run("SELECT MAX(week) AS newest FROM sales_lines")[0]["newest"]
     if newest is None:
         return
+    if prev_max is not None and (newest - prev_max) > timedelta(days=MAX_GAP_DAYS):
+        progress(
+            f"Preserved historical data (uploaded dates are > {MAX_GAP_DAYS} days ahead of existing history).",
+            stage="ingest",
+            percent=58,
+        )
+        return
     cutoff = newest - timedelta(weeks=WINDOW_WEEKS - 1)
+    remaining_weeks = db.run(
+        "SELECT COUNT(DISTINCT week) AS n FROM sales_lines WHERE week >= :cutoff",
+        cutoff=cutoff,
+    )[0]["n"]
+    if remaining_weeks < MIN_RETAINED_WEEKS:
+        progress(
+            f"Preserved historical data (trimming would leave only {remaining_weeks} weeks; at least {MIN_RETAINED_WEEKS} required).",
+            stage="ingest",
+            percent=58,
+        )
+        return
     removed = db.execute("DELETE FROM sales_lines WHERE week < :cutoff", cutoff=cutoff)
     if removed:
-        progress(f"Removed {removed:,} sales lines older than 2 years (before {cutoff:%Y-%m-%d}).")
+        progress(f"Removed {removed:,} sales lines older than 2 years (before {cutoff:%Y-%m-%d}).", stage="ingest", percent=58)
 
 
 # ---------- weekly sales, names and products ----------
@@ -232,15 +255,12 @@ def _write_products(codes: list, names: dict) -> list:
         conn.exec_driver_sql("DROP TABLE IF EXISTS product_words_new")
         conn.exec_driver_sql("CREATE TABLE products_new LIKE products")
         conn.exec_driver_sql("CREATE TABLE product_words_new LIKE product_words")
-    for start in range(0, len(product_rows), BATCH):
-        with engine.begin() as conn:
+        for start in range(0, len(product_rows), BATCH):
             conn.exec_driver_sql("INSERT INTO products_new (code, name, lower_code, lower_name) VALUES (%s, %s, %s, %s)",
                                  product_rows[start:start + BATCH])
-    for start in range(0, len(word_rows), BATCH):
-        with engine.begin() as conn:
+        for start in range(0, len(word_rows), BATCH):
             conn.exec_driver_sql("INSERT INTO product_words_new (code, word) VALUES (%s, %s)",
                                  word_rows[start:start + BATCH])
-    with engine.begin() as conn:
         conn.exec_driver_sql("RENAME TABLE products TO products_old, products_new TO products, "
                              "product_words TO product_words_old, product_words_new TO product_words")
         conn.exec_driver_sql("DROP TABLE products_old")
@@ -250,17 +270,15 @@ def _write_products(codes: list, names: dict) -> list:
 
 def _write_weekly_sales(table: pd.DataFrame) -> None:
     engine = db.get_engine()
+    sql = "INSERT INTO weekly_sales_new (stock_code, week, demand, unit_price) VALUES (%s, %s, %s, %s)"
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE IF EXISTS weekly_sales_new")
         conn.exec_driver_sql("CREATE TABLE weekly_sales_new LIKE weekly_sales")
-    sql = "INSERT INTO weekly_sales_new (stock_code, week, demand, unit_price) VALUES (%s, %s, %s, %s)"
-    for start in range(0, len(table), BATCH):
-        part = table.iloc[start:start + BATCH]
-        records = [(s, w.to_pydatetime(), float(d), float(p))
-                   for s, w, d, p in zip(part["StockCode"], part["Week"], part["Demand"], part["UnitPrice"])]
-        with engine.begin() as conn:
+        for start in range(0, len(table), BATCH):
+            part = table.iloc[start:start + BATCH]
+            records = [(s, w.to_pydatetime(), float(d), float(p))
+                       for s, w, d, p in zip(part["StockCode"], part["Week"], part["Demand"], part["UnitPrice"])]
             conn.exec_driver_sql(sql, records)
-    with engine.begin() as conn:
         conn.exec_driver_sql("RENAME TABLE weekly_sales TO weekly_sales_old, weekly_sales_new TO weekly_sales")
         conn.exec_driver_sql("DROP TABLE weekly_sales_old")
 
@@ -292,6 +310,11 @@ def make_training_rows(table: pd.DataFrame) -> pd.DataFrame:
             "UnitPrice": price[k - 1: n - 1],
             "Demand": demand[k:],
         }))
+    if not parts:
+        raise ValueError(
+            f"Not enough weekly history to train lag features: at least {MIN_HISTORY_WEEKS + 1} weeks "
+            "of sales history are required for at least one product."
+        )
     return pd.concat(parts, ignore_index=True)
 
 
@@ -315,7 +338,7 @@ def _rebuild_and_train(progress) -> dict:
     _ensure_original(progress)
     if not _marker_set():
         raise ValueError(NOT_LOADED_MESSAGE)
-    progress("Adding up weekly sales in the database...")
+    progress("Adding up weekly sales in the database...", stage="aggregate", percent=64)
     raw = _weekly_input_from_db(engine)
     if raw.empty:
         raise ValueError("There is no sales data in the database. Upload a file first.")
@@ -327,16 +350,23 @@ def _rebuild_and_train(progress) -> dict:
     codes = sorted(table["StockCode"].unique())
     del raw
 
-    progress(f"Saving {len(codes):,} products...")
+    progress(f"Saving {len(codes):,} products...", stage="aggregate", percent=70)
     new_products = _write_products(codes, names)
-    progress("Saving weekly sales...")
+    progress("Saving weekly sales...", stage="aggregate", percent=76)
     _write_weekly_sales(table)
 
-    progress("Training the model (this can take a few minutes)...")
+    progress("Training evaluation model...", stage="train", percent=82)
+    data_from = table["Week"].min().strftime("%Y-%m-%d")
+    data_to = table["Week"].max().strftime("%Y-%m-%d")
     train_rows = make_training_rows(table)
+    del table
+    gc.collect()
     weeks = sorted(train_rows["Week"].unique())
     if len(weeks) < 9 or train_rows.empty:
-        raise ValueError("Not enough weekly history to train the model (at least 9 weeks are needed).")
+        raise ValueError(
+            f"Not enough weekly history to train the model (at least {MIN_HISTORY_WEEKS + 1} weeks "
+            "of sales history are required)."
+        )
     cutoff = weeks[-8]
     train = train_rows[train_rows["Week"] < cutoff]
     test = train_rows[train_rows["Week"] >= cutoff]
@@ -344,16 +374,22 @@ def _rebuild_and_train(progress) -> dict:
     pred = np.maximum(model.predict(test[FEATURES]), 0)
     mae = float(np.mean(np.abs(pred - test["Demand"])))
     baseline = float(np.mean(np.abs(test["rolling_mean_4"] - test["Demand"])))
+    del model, pred, train, test
+    gc.collect()
+    progress("Fitting final production model...", stage="train", percent=91)
     final = new_model().fit(train_rows[FEATURES], train_rows["Demand"])
     model_doc = _model_to_dict(final)
+    del train_rows, final
+    gc.collect()
+    progress("Saving retrained model and metrics...", stage="train", percent=97)
 
     now = datetime.now(timezone.utc)
     metrics = {
         "mae_model": round(mae, 2),
         "mae_4week_average": round(baseline, 2),
         "test_weeks": 8,
-        "data_from": table["Week"].min().strftime("%Y-%m-%d"),
-        "data_to": table["Week"].max().strftime("%Y-%m-%d"),
+        "data_from": data_from,
+        "data_to": data_to,
         "products": len(codes),
         "products_named": sum(1 for c in codes if names.get(c)),
         "trained_on": now.strftime("%Y-%m-%d"),
@@ -369,8 +405,9 @@ def _rebuild_and_train(progress) -> dict:
 
 def run_upload(path: str, file_name: str, progress) -> dict:
     db.apply_schema()
-    progress("Reading the uploaded file...")
+    progress("Reading and validating the uploaded file...", stage="read", percent=14)
     _ensure_original(progress)
+    prev_max = db.run("SELECT MAX(week) AS newest FROM sales_lines")[0]["newest"]
 
     rows_in_file = added_total = updated_total = 0
     for number, chunk in enumerate(read_chunks(path), 1):
@@ -379,14 +416,16 @@ def run_upload(path: str, file_name: str, progress) -> dict:
         added, updated = _store_lines(cleaned)
         added_total += added
         updated_total += updated
-        progress(f"Adding and updating rows... part {number}, {rows_in_file:,} valid rows read")
+        progress(f"Adding and updating rows... part {number}, {rows_in_file:,} valid rows read",
+                 stage="ingest", percent=min(55, 22 + number * 3))
     if rows_in_file == 0:
         raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
     if rows_in_file >= FULL_DATA_MIN_ROWS:
         _set_marker()
     progress(f"{added_total:,} new rows added, {updated_total:,} rows updated, "
-             f"{rows_in_file - added_total - updated_total:,} unchanged rows skipped.")
-    _keep_only_window(progress)
+             f"{rows_in_file - added_total - updated_total:,} unchanged rows skipped.",
+             stage="ingest", percent=56)
+    _keep_only_window(progress, prev_max=prev_max)
 
     trained = _rebuild_and_train(progress)
     result = {

@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: stockout-risk-predictor
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MYSQL_HOST
+        sync: false
+      - key: MYSQL_PORT
+        value: "3306"
+      - key: MYSQL_USER
+        sync: false
+      - key: MYSQL_PASSWORD
+        sync: false
+      - key: MYSQL_DATABASE
+        value: retail_stockout
+      - key: MYSQL_SSL
+        value: "true"
+      - key: MYSQL_SSL_CA
+        value: aiven-ca.pem
+      - key: STOCK_PROVIDER
+        value: mock
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_RATE_LIMIT
+        value: "30"

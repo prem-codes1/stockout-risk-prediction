@@ -88,10 +88,27 @@ def build_weekly_table(df):
                    .agg(Demand=("Quantity", "sum"), UnitPrice=("UnitPrice", "mean"))
                    .reset_index())
 
-    # Create a complete Cartesian grid of (every product x every Monday) so zero-sale weeks exist explicitly
-    last_week = df["Week"].max()
-    first_week = max(df["Week"].min(), last_week - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
-    weeks = pd.date_range(first_week, last_week, freq="W-MON")
+    # Create a complete Cartesian grid of (every product x every Monday) so zero-sale weeks exist explicitly.
+    # If new data has a large (>180 day) gap from historical data (e.g. 2026 rows added to 2010-2011),
+    # preserve the historical dense grid and attach the new active weeks instead of dropping history.
+    distinct_weeks = np.sort(weekly["Week"].unique())
+    last_week = pd.Timestamp(distinct_weeks[-1])
+    first_week = pd.Timestamp(distinct_weeks[0])
+    if (last_week - first_week).days > WINDOW_WEEKS * 7:
+        diffs = pd.Series(distinct_weeks).diff().dt.days.fillna(0)
+        gap_positions = diffs[diffs > 180].index.tolist()
+        split_idx = gap_positions[-1] if gap_positions else len(distinct_weeks)
+        hist_weeks_raw = distinct_weeks[:split_idx]
+        recent_weeks = pd.DatetimeIndex(distinct_weeks[split_idx:])
+        if len(hist_weeks_raw) > 0:
+            h_last = pd.Timestamp(hist_weeks_raw[-1])
+            h_first = max(pd.Timestamp(hist_weeks_raw[0]), h_last - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
+            weeks = pd.date_range(h_first, h_last, freq="W-MON").union(recent_weeks)
+        else:
+            weeks = recent_weeks
+    else:
+        first_in_win = max(first_week, last_week - pd.Timedelta(weeks=WINDOW_WEEKS - 1))
+        weeks = pd.date_range(first_in_win, last_week, freq="W-MON")
     codes = sorted(weekly["StockCode"].unique())
     grid = pd.MultiIndex.from_product([codes, weeks], names=["StockCode", "Week"]).to_frame(index=False)
 

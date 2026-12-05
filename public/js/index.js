@@ -51,6 +51,9 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
     document.querySelectorAll('.view').forEach((view) => {
       view.hidden = view.id !== `view-${btn.dataset.view}`;
     });
+    if (btn.dataset.view === 'upload' && typeof syncUploadViewStatus === 'function') {
+      syncUploadViewStatus();
+    }
   });
 });
 
@@ -710,6 +713,209 @@ function readFileAsBase64(file) {
   });
 }
 
+const uploadTracker = $('uploadTracker');
+const wfBusyBanner = $('wfBusyBanner');
+const wfBusyText = $('wfBusyText');
+const wfFileName = $('wfFileName');
+const wfStatusBadge = $('wfStatusBadge');
+const wfPercent = $('wfPercent');
+const wfBarTrack = $('wfBarTrack');
+const wfBarFill = $('wfBarFill');
+const wfSteps = $('wfSteps');
+const wfElapsed = $('wfElapsed');
+const wfEtaLabel = $('wfEtaLabel');
+const wfEta = $('wfEta');
+
+const WORKFLOW_STEPS = [
+  { key: 'upload', title: 'Upload file', desc: 'Sending CSV / Excel file to the server' },
+  { key: 'read', title: 'Validate & parse', desc: 'Checking required Online Retail columns' },
+  { key: 'ingest', title: 'Ingest & deduplicate', desc: 'Inserting new rows, updating changes & trimming 2-year window' },
+  { key: 'aggregate', title: 'Aggregate weekly sales', desc: 'Computing weekly demand & prices in MySQL' },
+  { key: 'train', title: 'Retrain ML model', desc: 'Fitting demand forecast model & updating accuracy metrics' },
+  { key: 'done', title: 'Completed', desc: 'Dashboard & predictions are ready with the new data' },
+];
+
+const STAGE_ORDER = { upload: 0, read: 1, ingest: 2, aggregate: 3, train: 4, done: 5 };
+
+let wfState = {
+  active: false,
+  busyOtherUser: false,
+  fileName: '',
+  stage: 'upload',
+  percent: 0,
+  message: '',
+  status: 'running',
+  elapsedSeconds: 0,
+  etaSeconds: null,
+  lastTickMs: Date.now(),
+};
+let wfTicker = null;
+
+function formatDuration(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return 'Calculating…';
+  const s = Math.max(0, Math.round(sec));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  if (mins === 0) return `${rem}s`;
+  return `${mins}m ${String(rem).padStart(2, '0')}s`;
+}
+
+function startWfTicker() {
+  if (wfTicker) return;
+  wfTicker = setInterval(() => {
+    if (!wfState.active || wfState.status !== 'running') {
+      stopWfTicker();
+      return;
+    }
+    const now = Date.now();
+    const dt = Math.floor((now - wfState.lastTickMs) / 1000);
+    if (dt >= 1) {
+      wfState.elapsedSeconds += dt;
+      if (wfState.etaSeconds !== null && wfState.etaSeconds > 1) {
+        wfState.etaSeconds = Math.max(1, wfState.etaSeconds - dt);
+      }
+      wfState.lastTickMs = now;
+      wfElapsed.textContent = formatDuration(wfState.elapsedSeconds);
+      wfEta.textContent = wfState.etaSeconds !== null ? `~${formatDuration(wfState.etaSeconds)}` : 'Estimating…';
+    }
+  }, 1000);
+}
+
+function stopWfTicker() {
+  clearInterval(wfTicker);
+  wfTicker = null;
+}
+
+function renderWorkflow(opts = {}) {
+  Object.assign(wfState, opts);
+  wfState.active = true;
+  wfState.lastTickMs = Date.now();
+  uploadTracker.hidden = false;
+
+  wfBusyBanner.hidden = !wfState.busyOtherUser;
+  if (wfState.busyOtherUser) {
+    wfBusyText.textContent = 'Another upload update is in progress, please wait.';
+    wfEtaLabel.textContent = 'Estimated wait time before you can upload';
+  } else {
+    wfEtaLabel.textContent = 'Estimated time remaining';
+  }
+
+  wfFileName.textContent = wfState.fileName || 'Dataset update';
+  const pct = Math.max(0, Math.min(100, Math.round(wfState.percent || 0)));
+  wfPercent.textContent = `${pct}%`;
+  wfBarTrack.setAttribute('aria-valuenow', String(pct));
+  wfBarFill.style.width = `${pct}%`;
+  wfBarFill.classList.toggle('failed', wfState.status === 'failed');
+
+  wfStatusBadge.classList.remove('done', 'failed');
+  if (wfState.status === 'done') {
+    wfStatusBadge.textContent = 'COMPLETED';
+    wfStatusBadge.classList.add('done');
+  } else if (wfState.status === 'failed') {
+    wfStatusBadge.textContent = 'FAILED';
+    wfStatusBadge.classList.add('failed');
+  } else {
+    wfStatusBadge.textContent = wfState.busyOtherUser ? 'WAITING' : 'IN PROGRESS';
+  }
+
+  const activeIdx = STAGE_ORDER[wfState.stage] ?? 1;
+  const items = WORKFLOW_STEPS.map((step, idx) => {
+    const li = document.createElement('li');
+    let cls = 'wf-step';
+    let icon = String(idx + 1);
+    let tag = 'Next';
+    let desc = step.desc;
+
+    if (wfState.status === 'done') {
+      cls += ' done';
+      icon = '✓';
+      tag = 'Done';
+    } else if (wfState.status === 'failed' && idx === activeIdx) {
+      cls += ' failed';
+      icon = '!';
+      tag = 'Failed';
+      desc = wfState.message || step.desc;
+    } else if (idx < activeIdx) {
+      cls += ' done';
+      icon = '✓';
+      tag = 'Done';
+    } else if (idx === activeIdx) {
+      cls += ' active';
+      icon = '●';
+      tag = 'Active';
+      if (wfState.message) desc = wfState.message;
+    }
+
+    li.className = cls;
+    const node = el('div', 'wf-node', icon);
+    const body = el('div', 'wf-step-body');
+    body.appendChild(el('div', 'wf-step-title', step.title));
+    body.appendChild(el('div', 'wf-step-desc', desc));
+    const tagEl = el('div', 'wf-step-tag', tag);
+    li.append(node, body, tagEl);
+    return li;
+  });
+  wfSteps.replaceChildren(...items);
+
+  wfElapsed.textContent = formatDuration(wfState.elapsedSeconds);
+  if (wfState.status === 'done') {
+    wfEta.textContent = '0s (Complete)';
+    stopWfTicker();
+  } else if (wfState.status === 'failed') {
+    wfEta.textContent = 'Stopped';
+    stopWfTicker();
+  } else {
+    wfEta.textContent = wfState.etaSeconds !== null ? `~${formatDuration(wfState.etaSeconds)}` : 'Estimating…';
+    startWfTicker();
+  }
+}
+
+function applyJobToWorkflow(job, busyOtherUser = false) {
+  renderWorkflow({
+    busyOtherUser,
+    fileName: job.file_name || wfState.fileName || 'Dataset update',
+    stage: job.stage || (job.status === 'done' ? 'done' : 'read'),
+    percent: job.percent ?? (job.status === 'done' ? 100 : 12),
+    message: job.error || job.message || '',
+    status: job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : 'running',
+    elapsedSeconds: job.elapsed_seconds ?? wfState.elapsedSeconds,
+    etaSeconds: job.eta_seconds ?? null,
+  });
+}
+
+async function syncUploadViewStatus() {
+  if (jobPoll) return;
+  try {
+    const job = await (await fetch('/upload/status')).json();
+    if (job.status === 'running') {
+      uploadBtn.disabled = true;
+      showStatus(uploadStatus, 'Another upload update is in progress, please wait.');
+      applyJobToWorkflow(job, true);
+      waitForUploadJob(true);
+    }
+  } catch (err) {
+    /* ignore transient check failure */
+  }
+}
+
+function waitForUploadJob(busyOtherUser = false) {
+  clearInterval(jobPoll);
+  jobPoll = setInterval(async () => {
+    try {
+      const job = await (await fetch('/upload/status')).json();
+      if (job.status === 'running') {
+        applyJobToWorkflow(job, busyOtherUser);
+        return;
+      }
+      clearInterval(jobPoll);
+      jobPoll = null;
+      finishUpload(job, busyOtherUser);
+    } catch (err) {
+      /* network hiccup: keep checking */
+    }
+  }, 2500);
+}
+
 // Checks the background job every 3 seconds and shows its progress in the given box.
 function waitForJob(target, onDone) {
   clearInterval(jobPoll);
@@ -721,6 +927,7 @@ function waitForJob(target, onDone) {
         return;
       }
       clearInterval(jobPoll);
+      jobPoll = null;
       onDone(job);
     } catch (err) {
       /* network hiccup: keep checking */
@@ -728,17 +935,25 @@ function waitForJob(target, onDone) {
   }, 3000);
 }
 
-function finishUpload(job) {
+function finishUpload(job, busyOtherUser = false) {
   uploadBtn.disabled = false;
   if (job.status === 'done') {
+    applyJobToWorkflow(job, false);
     const r = job.result;
-    showStatus(uploadStatus,
-      `Done. ${r.rows_added.toLocaleString()} new rows added, ${r.duplicates_skipped.toLocaleString()} duplicate rows skipped, ` +
-      `${(r.rows_updated || 0).toLocaleString()} rows updated, ${r.new_products.toLocaleString()} new products. The model was retrained (typical error ${r.mae_model} units).`,
-      'success');
-    uploadFile.value = '';
+    if (busyOtherUser) {
+      showStatus(uploadStatus,
+        'Previous upload update completed. You can now upload your CSV file.',
+        'success');
+    } else {
+      showStatus(uploadStatus,
+        `Done. ${r.rows_added.toLocaleString()} new rows added, ${r.duplicates_skipped.toLocaleString()} duplicate rows skipped, ` +
+        `${(r.rows_updated || 0).toLocaleString()} rows updated, ${r.new_products.toLocaleString()} new products. The model was retrained (typical error ${r.mae_model} units).`,
+        'success');
+      uploadFile.value = '';
+    }
     loadDashboard();
   } else {
+    applyJobToWorkflow(job, busyOtherUser);
     showStatus(uploadStatus, job.error || 'The update failed.', 'error');
   }
 }
@@ -772,7 +987,12 @@ async function postJson(url, body) {
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `The server returned an error (HTTP ${res.status}).`);
+  if (!res.ok) {
+    const err = new Error(data.error || `The server returned an error (HTTP ${res.status}).`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -781,19 +1001,63 @@ uploadBtn.addEventListener('click', async () => {
   if (!file) return showStatus(uploadStatus, 'Please choose an .xlsx or .csv file first.', 'error');
 
   uploadBtn.disabled = true;
+  uploadStatus.replaceChildren();
+  const uploadStarted = Date.now();
+  renderWorkflow({
+    busyOtherUser: false,
+    fileName: file.name,
+    stage: 'upload',
+    percent: 2,
+    message: `Preparing ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`,
+    status: 'running',
+    elapsedSeconds: 0,
+    etaSeconds: null,
+  });
+
   try {
     const { upload_id } = await postJson('/upload/start', { file_name: file.name });
     const total = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
     for (let index = 0; index < total; index++) {
       const piece = new Uint8Array(await file.slice(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES).arrayBuffer());
-      showStatus(uploadStatus, `Uploading the file... ${Math.round(((index + 1) / total) * 100)}%`);
+      const pct = Math.max(3, Math.round(((index + 1) / total) * 10));
+      renderWorkflow({
+        busyOtherUser: false,
+        fileName: file.name,
+        stage: 'upload',
+        percent: pct,
+        message: `Uploading chunk ${index + 1} of ${total} (${Math.round(((index + 1) / total) * 100)}%)`,
+        status: 'running',
+        elapsedSeconds: Math.floor((Date.now() - uploadStarted) / 1000),
+      });
       await postJson('/upload/chunk', { upload_id, index, data_base64: bytesToBase64(piece) });
     }
     await postJson('/upload/finish', { upload_id });
-    showStatus(uploadStatus, 'File received. Adding the data and retraining the model. This can take several minutes...');
-    waitForJob(uploadStatus, finishUpload);
+    renderWorkflow({
+      busyOtherUser: false,
+      fileName: file.name,
+      stage: 'read',
+      percent: 12,
+      message: 'File received. Starting database & model pipeline...',
+      status: 'running',
+      elapsedSeconds: Math.floor((Date.now() - uploadStarted) / 1000),
+    });
+    waitForUploadJob(false);
   } catch (err) {
+    if (err.status === 409 && err.data?.busy && err.data?.job) {
+      showStatus(uploadStatus, 'Another upload update is in progress, please wait.');
+      applyJobToWorkflow(err.data.job, true);
+      waitForUploadJob(true);
+      return;
+    }
     uploadBtn.disabled = false;
+    renderWorkflow({
+      busyOtherUser: false,
+      fileName: file.name,
+      stage: wfState.stage || 'upload',
+      percent: wfState.percent || 0,
+      message: err.message,
+      status: 'failed',
+    });
     showStatus(uploadStatus, err.message, 'error');
   }
 });

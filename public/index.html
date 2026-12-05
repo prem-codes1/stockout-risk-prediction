@@ -119,6 +119,41 @@
           <button id="uploadBtn" class="primary" type="button">Upload and retrain</button>
         </div>
         <div id="uploadStatus" class="upload-status" aria-live="polite"></div>
+
+        <div id="uploadTracker" class="wf-card" hidden aria-live="polite">
+          <div id="wfBusyBanner" class="wf-busy-banner" hidden>
+            <span class="wf-busy-dot"></span>
+            <span id="wfBusyText">Another upload update is in progress, please wait.</span>
+          </div>
+
+          <div class="wf-header">
+            <div class="wf-title-wrap">
+              <span class="wf-eyebrow">DATA PIPELINE</span>
+              <div class="wf-file-row">
+                <strong id="wfFileName" class="wf-file-name">sales_data.csv</strong>
+                <span id="wfStatusBadge" class="wf-badge">RUNNING</span>
+              </div>
+            </div>
+            <div class="wf-percent" id="wfPercent">0%</div>
+          </div>
+
+          <div class="wf-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wfBarTrack">
+            <div class="wf-bar-fill" id="wfBarFill" style="width: 0%"></div>
+          </div>
+
+          <ol class="wf-steps" id="wfSteps"></ol>
+
+          <div class="wf-footer">
+            <div class="wf-time-item">
+              <span class="wf-time-label">Elapsed</span>
+              <strong id="wfElapsed">0s</strong>
+            </div>
+            <div class="wf-time-item wf-time-right">
+              <span class="wf-time-label" id="wfEtaLabel">Estimated time remaining</span>
+              <strong id="wfEta" class="wf-eta-value">Calculating…</strong>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 

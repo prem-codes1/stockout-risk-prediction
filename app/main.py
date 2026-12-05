@@ -289,7 +289,11 @@ def upload(body: dict = Body(default_factory=dict)):
     if len(data) > MAX_UPLOAD_BYTES:
         return JSONResponse(status_code=413, content={"error": "The file is larger than 25 MB."})
     if jobs.is_running():
-        return JSONResponse(status_code=409, content={"error": "An update is already running. Please wait for it to finish."})
+        return JSONResponse(status_code=409, content={
+            "error": "Another upload update is in progress, please wait.",
+            "busy": True,
+            "job": jobs.status(),
+        })
 
     from . import training  # loaded only when needed, so the rest of the server runs without pandas
     fd, path = tempfile.mkstemp(suffix=ext)
@@ -320,7 +324,11 @@ def upload_start(body: dict = Body(default_factory=dict)):
     if ext not in (".xlsx", ".csv"):
         return JSONResponse(status_code=400, content={"error": "Please choose an .xlsx or .csv file."})
     if jobs.is_running():
-        return JSONResponse(status_code=409, content={"error": "An update is already running. Please wait for it to finish."})
+        return JSONResponse(status_code=409, content={
+            "error": "Another upload update is in progress, please wait.",
+            "busy": True,
+            "job": jobs.status(),
+        })
     fd, path = tempfile.mkstemp(suffix=ext)
     os.close(fd)
     upload_id = uuid.uuid4().hex
@@ -360,7 +368,11 @@ def upload_finish(body: dict = Body(default_factory=dict)):
         return JSONResponse(status_code=400, content={"error": "The file is empty."})
     if jobs.is_running():
         os.remove(pending["path"])
-        return JSONResponse(status_code=409, content={"error": "An update is already running. Please wait for it to finish."})
+        return JSONResponse(status_code=409, content={
+            "error": "Another upload update is in progress, please wait.",
+            "busy": True,
+            "job": jobs.status(),
+        })
     from . import training  # noqa: F401  (loaded when the job runs)
     jobs.start("upload", pending["name"], _upload_task, pending["path"], pending["name"])
     return JSONResponse(status_code=202, content={"status": "running"})

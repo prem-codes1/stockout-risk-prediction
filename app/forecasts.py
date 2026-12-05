@@ -3,12 +3,26 @@ import threading
 import time
 
 from . import store
-from .forecast import forecast_stockout
+from .forecast import DAY_MS, forecast_stockout, ms_to_date
 from .stock import MockStockProvider
 
 TTL_SECONDS = 300
 _cache = None  # (time, list)
 _lock = threading.Lock()
+
+
+def _baseline_forecast(code: str, name, rows: list) -> dict:
+    """Fallback forecast for newly added cold-start products with fewer than 8 weeks of history."""
+    avg = sum(r["demand"] for r in rows) / len(rows)
+    rounded = round(max(avg, 0.0), 1)
+    next_week = ms_to_date(rows[-1]["week"] + 7 * DAY_MS)
+    return {
+        "code": code,
+        "name": name,
+        "predicted_demand": rounded,
+        "next_week": next_week,
+        "baseline": True,
+    }
 
 
 def compute() -> list:
@@ -25,6 +39,8 @@ def compute() -> list:
                 "predicted_demand": r["data"]["predicted_demand"],
                 "next_week": r["data"]["next_week"],
             })
+        elif rows:
+            result.append(_baseline_forecast(code, names.get(code), rows))
     result.sort(key=lambda f: f["predicted_demand"], reverse=True)
     return result
 
