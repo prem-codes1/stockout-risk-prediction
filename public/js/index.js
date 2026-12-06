@@ -44,18 +44,59 @@ function el(tag, className, text) {
   return node;
 }
 
-// ---------- view switching ----------
-document.querySelectorAll('.nav-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.view').forEach((view) => {
-      view.hidden = view.id !== `view-${btn.dataset.view}`;
-    });
-    if (btn.dataset.view === 'upload' && typeof syncUploadViewStatus === 'function') {
-      syncUploadViewStatus();
-    }
+// ---------- view switching & SPA routing ----------
+const VIEW_PATHS = {
+  dashboard: '/dashboard',
+  search: '/search',
+  upload: '/add-data',
+};
+const PATH_VIEWS = {
+  '/': 'dashboard',
+  '/dashboard': 'dashboard',
+  '/search': 'search',
+  '/add-data': 'upload',
+};
+
+function viewFromLocation() {
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (PATH_VIEWS[path]) return PATH_VIEWS[path];
+  const hash = window.location.hash.replace(/^#\/?/, '');
+  if (VIEW_PATHS[hash]) return hash;
+  if (hash === 'add-data') return 'upload';
+  return 'dashboard';
+}
+
+function activateView(viewName) {
+  const target = VIEW_PATHS[viewName] ? viewName : 'dashboard';
+  document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === target));
+  document.querySelectorAll('.view').forEach((view) => {
+    view.hidden = view.id !== `view-${target}`;
   });
+  if (target === 'upload' && typeof syncUploadViewStatus === 'function') {
+    syncUploadViewStatus();
+  }
+}
+
+function navigateTo(viewName, { replace = false } = {}) {
+  const target = VIEW_PATHS[viewName] ? viewName : 'dashboard';
+  const nextPath = VIEW_PATHS[target];
+  activateView(target);
+  if (window.location.pathname !== nextPath) {
+    const fn = replace ? 'replaceState' : 'pushState';
+    window.history[fn]({ view: target }, '', nextPath);
+  }
+}
+
+document.querySelectorAll('.nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => navigateTo(btn.dataset.view));
 });
+
+window.addEventListener('popstate', () => {
+  activateView(viewFromLocation());
+});
+
+// Apply initial route once all DOM refs and handlers are initialized
+queueMicrotask(() => navigateTo(viewFromLocation(), { replace: true }));
 
 // ---------- dashboard ----------
 function dashboardRows() {

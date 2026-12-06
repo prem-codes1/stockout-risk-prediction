@@ -14,7 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -455,6 +455,13 @@ def remove_data_after(date: str):
     store.clear_model_cache()
     jobs.start("cleanup", date, training.run_rebuild)
     return {"sales_lines_removed": removed, "status": "rebuilding", "keep_data_up_to": date}
+
+
+@app.get("/dashboard", include_in_schema=False)
+@app.get("/search", include_in_schema=False)
+@app.get("/add-data", include_in_schema=False)
+def spa_routes():
+    return FileResponse(PUBLIC_DIR / "index.html")
 
 
 # The web page (dashboard). Must be last so the API routes above are matched first.
