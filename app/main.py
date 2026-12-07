@@ -37,19 +37,22 @@ jobs.add_finish_hook(forecasts.reset)  # new data means new forecasts
 @asynccontextmanager
 async def lifespan(app):
     # Runs once on server startup: ensures MySQL tables exist and preloads cached model trees
+    db_ready = False
     try:
         db.apply_schema()
+        db_ready = True
         log.info("Connected to MySQL")
     except Exception as exc:
-        log.error("Could not connect to MySQL: %s", exc)
-        log.error("Check the MYSQL_* settings in your .env file.")
-        raise
-    try:
-        store.get_model()
-        log.info("Trained model loaded")
-    except Exception:
-        log.warning("No trained model in the database yet. Run: python scripts/seed.py, "
-                    "or upload data on the Add data page.")
+        # Log but do not re-raise so Uvicorn still binds $PORT and passes/retries Render health checks
+        log.error("Could not connect to MySQL on startup: %s", exc)
+        log.error("Check the MYSQL_* settings; server will stay up and retry on incoming requests.")
+    if db_ready:
+        try:
+            store.get_model()
+            log.info("Trained model loaded")
+        except Exception:
+            log.warning("No trained model in the database yet. Run: python scripts/seed.py, "
+                        "or upload data on the Add data page.")
     yield
 
 
