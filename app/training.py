@@ -1,5 +1,9 @@
 """Adds sales data to MySQL and retrains the model, using little memory.
 
+Purpose: Streams uploaded `.xlsx`/`.csv` files in 20,000-row chunks, deduplicates `sales_lines`, enforces 2-year window safeguards, builds era-aware weekly grids, atomically swaps MySQL tables, and retrains `HistGradientBoostingRegressor`.
+Where used: Lazy-imported by `app.main` inside background worker threads (`run_upload`, `run_rebuild`, `run_retrain_after_delete`).
+Workflow role: Executes stages 2–5 (`read`, `ingest`, `aggregate`, `train`) of the Add Data / Delete Product pipeline without blocking API requests.
+
 Each sales line is identified by invoice number, product code and exact invoice date.
 - A line with a new key is added.
 - A line with a known key and a changed value (quantity, price, description, customer, country) updates the stored line.
@@ -115,10 +119,11 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
 def _existing_lines(engine, keys: list) -> dict:
     """Stored lines for these keys: {(invoice, product, date): (description, quantity, price, customer, country, week)}"""
     found = {}
+    # Query composite primary keys in 500-key batches to stay well below MySQL max_allowed_packet limits
     for start in range(0, len(keys), 500):
         chunk = keys[start:start + 500]
         placeholders = ",".join(["(%s, %s, %s)"] * len(chunk))
-        params = [value for key in chunk for value in key]
+        params = [value for key in chunk for value in key]  # Flatten list of 3-tuples for SQL IN clause
         with engine.connect() as conn:
             rows = conn.exec_driver_sql(
                 "SELECT invoice_no, stock_code, invoice_date, description, quantity, unit_price, customer_id, country, week "
@@ -195,6 +200,7 @@ def _keep_only_window(progress, prev_max=None) -> None:
     newest = db.run("SELECT MAX(week) AS newest FROM sales_lines")[0]["newest"]
     if newest is None:
         return
+    # Safeguard 1: if uploaded dates jump >180 days ahead (e.g., 2026 data added to 2011 history), skip trimming
     if prev_max is not None and (newest - prev_max) > timedelta(days=MAX_GAP_DAYS):
         progress(
             f"Preserved historical data (uploaded dates are > {MAX_GAP_DAYS} days ahead of existing history).",
@@ -207,6 +213,7 @@ def _keep_only_window(progress, prev_max=None) -> None:
         "SELECT COUNT(DISTINCT week) AS n FROM sales_lines WHERE week >= :cutoff",
         cutoff=cutoff,
     )[0]["n"]
+    # Safeguard 2: never trim if fewer than 12 distinct weeks would remain for lag-feature training
     if remaining_weeks < MIN_RETAINED_WEEKS:
         progress(
             f"Preserved historical data (trimming would leave only {remaining_weeks} weeks; at least {MIN_RETAINED_WEEKS} required).",
@@ -261,6 +268,7 @@ def _write_products(codes: list, names: dict) -> list:
         for start in range(0, len(word_rows), BATCH):
             conn.exec_driver_sql("INSERT INTO product_words_new (code, word) VALUES (%s, %s)",
                                  word_rows[start:start + BATCH])
+        # Atomic shadow-table swap: readers never see a partially populated or empty table
         conn.exec_driver_sql("RENAME TABLE products TO products_old, products_new TO products, "
                              "product_words TO product_words_old, product_words_new TO product_words")
         conn.exec_driver_sql("DROP TABLE products_old")
@@ -295,6 +303,7 @@ def make_training_rows(table: pd.DataFrame) -> pd.DataFrame:
         k = MIN_HISTORY_WEEKS
         if n <= k:
             continue
+        # Vectorized zero-copy sliding window view: produces (n - k, k) matrix of 8-week lookbacks
         windows = np.lib.stride_tricks.sliding_window_view(demand, k)[: n - k]
         last4 = windows[:, -4:]
         weeks = pd.DatetimeIndex(group["Week"].to_numpy())[k:]
@@ -303,11 +312,11 @@ def make_training_rows(table: pd.DataFrame) -> pd.DataFrame:
             "Week": weeks,
             "lag_1": windows[:, -1], "lag_2": windows[:, -2], "lag_3": windows[:, -3], "lag_4": windows[:, -4],
             "rolling_mean_4": last4.mean(axis=1),
-            "rolling_std_4": last4.std(axis=1, ddof=1),
+            "rolling_std_4": last4.std(axis=1, ddof=1),  # Sample std (ddof=1) to match pandas & statistics.stdev
             "rolling_mean_8": windows.mean(axis=1),
             "month": weeks.month.to_numpy(),
             "week_of_year": weeks.isocalendar().week.to_numpy(),
-            "UnitPrice": price[k - 1: n - 1],
+            "UnitPrice": price[k - 1: n - 1],  # Prior week's price avoids leaking target week's price
             "Demand": demand[k:],
         }))
     if not parts:

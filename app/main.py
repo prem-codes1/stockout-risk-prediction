@@ -1,5 +1,9 @@
 """FastAPI server for the Stockout Risk Predictor.
 
+Purpose: Defines all 16 HTTP REST endpoints, lifespan MySQL/model initialization, error handlers, chunked upload assembly, and static SPA serving.
+Where used: Entrypoint launched by Uvicorn (`uvicorn app.main:app --port 3000`) locally and inside the Docker container on Render.
+Workflow role: Central API orchestrator connecting the browser SPA (`public/`) to pure-Python inference (`forecast.py`), MySQL (`store.py`), stock (`stock.py`), Gemini AI (`gemini.py`), and background retraining (`jobs.py`, `training.py`).
+
 Start it with:   python -m uvicorn app.main:app --port 3000
 Open:            http://localhost:3000
 Interactive API docs (for testing): http://localhost:3000/docs
@@ -32,6 +36,7 @@ jobs.add_finish_hook(forecasts.reset)  # new data means new forecasts
 
 @asynccontextmanager
 async def lifespan(app):
+    # Runs once on server startup: ensures MySQL tables exist and preloads cached model trees
     try:
         db.apply_schema()
         log.info("Connected to MySQL")
@@ -53,6 +58,7 @@ app = FastAPI(title="Stockout Risk Predictor", lifespan=lifespan)
 
 @app.exception_handler(SQLAlchemyError)
 async def database_error(request, exc):
+    # Return structured 503 JSON instead of raw stack traces when MySQL is unreachable
     return JSONResponse(status_code=503, content={
         "error": "Database not available. Check the MYSQL_* settings in .env.", "detail": str(exc)[:300]})
 
@@ -249,7 +255,7 @@ def predict(body: dict = Body(default_factory=dict)):
     raw_stock = body.get("current_stock")
     if isinstance(raw_stock, str):
         raw_stock = raw_stock.strip()
-    has_explicit = raw_stock is not None and raw_stock != ""
+    has_explicit = raw_stock is not None and raw_stock != ""  # Distinguish omitted stock from explicit 0
     current = _number(raw_stock) if has_explicit else float("nan")
     stock_source = "manual"
 
@@ -263,6 +269,7 @@ def predict(body: dict = Body(default_factory=dict)):
                                                       "matches": resolved["matches"]})
     code = resolved["code"]
 
+    # If no valid manual stock was supplied, fall back to the configured live/mock stock provider
     if not has_explicit or not math.isfinite(current) or current < 0:
         try:
             _prepare_stock()
@@ -373,6 +380,7 @@ def upload_chunk(body: dict = Body(default_factory=dict)):
     pending = _pending_uploads.get(str(body.get("upload_id") or ""))
     if not pending:
         return JSONResponse(status_code=404, content={"error": "The upload was not found. Please start again."})
+    # Enforce strict sequential chunk ordering so out-of-order packets cannot corrupt the temp file
     if int(body.get("index", -1)) != pending["next"]:
         return JSONResponse(status_code=409, content={"error": "The upload arrived out of order. Please start again."})
     try:
@@ -384,7 +392,7 @@ def upload_chunk(body: dict = Body(default_factory=dict)):
         _pending_uploads.pop(str(body.get("upload_id")), None)
         os.remove(pending["path"])
         return JSONResponse(status_code=413, content={"error": "The file is larger than 25 MB."})
-    with open(pending["path"], "ab") as f:
+    with open(pending["path"], "ab") as f:  # Append decoded binary chunk to temp file
         f.write(data)
     pending["next"] += 1
     return {"received": pending["size"]}
@@ -457,6 +465,7 @@ def remove_data_after(date: str):
     return {"sales_lines_removed": removed, "status": "rebuilding", "keep_data_up_to": date}
 
 
+# Serve index.html for client-side History API routes so browser refreshes don't 404
 @app.get("/dashboard", include_in_schema=False)
 @app.get("/search", include_in_schema=False)
 @app.get("/add-data", include_in_schema=False)

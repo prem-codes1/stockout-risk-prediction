@@ -1,6 +1,10 @@
 """
 Rebuilds the project data from the raw Online Retail sheet and retrains the model.
 
+Purpose: Defines shared ML constants (`FEATURES`, `WINDOW_WEEKS`, `MIN_HISTORY_WEEKS`), cleans raw Excel transactions, builds era-aware weekly grids, trains `HistGradientBoostingRegressor` (L1 loss), evaluates 8-week holdout MAE, and exports 150 trees to JSON.
+Where used: Run standalone via CLI (`python scripts/retrain.py ...`) to regenerate `data/`, and imported by `app.training` for live in-app retraining.
+Workflow role: Serves as the single source of truth for feature engineering and model hyperparameters between offline seed generation and online retraining.
+
 Writes:
   data/weekly_history.csv   weekly demand and unit price for every product code
   data/products.json        product code -> product name (for the search box)

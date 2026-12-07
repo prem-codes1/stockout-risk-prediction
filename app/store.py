@@ -1,4 +1,9 @@
-"""All database reads and writes used by the API."""
+"""All database reads and writes used by the API.
+
+Purpose: Encapsulates parameterized SQL queries for product search/resolution, weekly sales history, singleton model/metrics caching, product deletion, and `user_history` audit logging.
+Where used: Imported by `app.main`, `app.forecasts`, `app.training`, and `tests/test_database.py`.
+Workflow role: Acts as the data-access layer between FastAPI/ML modules and the 10-table MySQL/TiDB `retail_stockout` schema.
+"""
 import json
 import re
 import threading
@@ -12,14 +17,17 @@ _model_lock = threading.Lock()
 
 
 def _like(value: str) -> str:
+    # Escape SQL LIKE wildcards (%, _, \) so user-typed punctuation is matched literally
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _ms(value: datetime) -> int:
+    # Convert naive MySQL DATETIME (stored as UTC) into UTC epoch milliseconds
     return int(value.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
 def _codes_to_try(text_value: str) -> list:
+    # Preserve order while deduplicating original and uppercase variants (e.g., '85123a' -> ['85123a', '85123A'])
     typed = text_value.strip()
     return list(dict.fromkeys([typed, typed.upper()]))
 
@@ -36,7 +44,7 @@ def search_products_db(query: str, limit: int = 10) -> list:
         # Candidates start with the first word typed; products.search_products then checks every word.
         sql += " OR code IN (SELECT code FROM product_words WHERE word LIKE :w)"
         params["w"] = _like(tokens[0]) + "%"
-    sql += ") LIMIT 200"
+    sql += ") LIMIT 200"  # Cap SQL candidate fetch at 200 rows before in-memory multi-word ranking
     return search_products(build_index(db.run(sql, **params)), query, limit)
 
 
@@ -92,6 +100,7 @@ def get_all_product_names() -> dict:
 
 
 def get_model() -> dict:
+    # Lazily load and cache the 150-tree JSON model in memory so predictions don't hit MySQL every call
     global _model_cache
     with _model_lock:
         if _model_cache is None:
@@ -99,6 +108,7 @@ def get_model() -> dict:
             if not rows:
                 raise RuntimeError("Model not found in database. Run: python scripts/seed.py, or upload data on the Add data page.")
             features, trees = rows[0]["features"], rows[0]["trees"]
+            # PyMySQL/SQLAlchemy may return JSON columns as str or pre-parsed Python objects depending on driver
             _model_cache = {
                 "features": json.loads(features) if isinstance(features, str) else features,
                 "baseline": float(rows[0]["baseline"]),
@@ -128,6 +138,7 @@ def count_products() -> int:
 def delete_product(code: str) -> int:
     """Remove a product from every table. Returns how many sales lines were removed."""
     engine = db.get_engine()
+    # Delete across all 4 product-related tables in a single atomic transaction
     with engine.begin() as conn:
         conn.exec_driver_sql("DELETE FROM product_words WHERE code = %s", (code,))
         conn.exec_driver_sql("DELETE FROM products WHERE code = %s", (code,))

@@ -1,5 +1,10 @@
 """Stock levels: a demo generator ("mock") or a warehouse system over HTTP ("rest").
-The mock output matches the earlier JavaScript version exactly."""
+The mock output matches the earlier JavaScript version exactly.
+
+Purpose: Abstracts inventory retrieval behind `MockStockProvider` (deterministic seeded stock) and `RestStockProvider` (live WMS HTTP client with TTL cache).
+Where used: Instantiated in `app.main` (`create_provider()`), passed to `app.forecasts.all_forecasts()`, and tested in `tests/test_products_and_stock.py`.
+Workflow role: Supplies current stock-on-hand to `/forecasts`, `/stock/bulk`, `/stock/{product}`, and `/predict` (when manual stock is omitted).
+"""
 import math
 import threading
 import time
@@ -12,12 +17,14 @@ DEFAULT_CACHE_TTL_S = 60.0
 
 def _wrap32(value: int) -> int:
     """Wrap an integer to 32 bits, like JavaScript's |0."""
+    # Python integers have arbitrary precision; mask to 32-bit signed two's complement
     value &= 0xFFFFFFFF
     return value - 0x100000000 if value & 0x80000000 else value
 
 
 def js_string_hash(text: str) -> int:
     """Same arithmetic as the earlier JavaScript hash: hash = ((hash << 5) - hash) + char, then |0."""
+    # Reproduces JS djb2-style hash so mock stock levels remain identical across JS and Python
     h = 0
     for ch in text:
         h = _wrap32(_wrap32(h << 5) - h + ord(ch))
@@ -37,8 +44,9 @@ class MockStockProvider:
     def _generate(self, code: str, forecast: float) -> int:
         if not forecast or forecast <= 0:
             return 0
+        # Deterministic pseudo-random seed in [0, 1) derived from product code hash
         seeded = math.fmod(abs(math.sin(js_string_hash(code)) * 10000), 1000) / 1000  # 0 to 1
-        # About 15% HIGH risk, 25% MEDIUM risk, 60% LOW risk
+        # About 15% HIGH risk (<1.0x), 25% MEDIUM risk (1.0–1.5x), 60% LOW risk (1.5–2.5x)
         if seeded < 0.15:
             multiplier = 0.3 + seeded * 0.7
         elif seeded < 0.40:
@@ -58,9 +66,11 @@ class MockStockProvider:
 
 
 class _Cache:
+    """Thread-safe in-memory TTL cache for REST stock responses."""
+
     def __init__(self, ttl_s: float):
         self.ttl_s = ttl_s
-        self.items: dict = {}
+        self.items: dict = {}  # Maps cache key -> (value, monotonic_expiry_timestamp)
         self.lock = threading.Lock()
 
     def get(self, key):
@@ -69,7 +79,7 @@ class _Cache:
             if entry is None:
                 return None
             value, expires = entry
-            if time.monotonic() > expires:
+            if time.monotonic() > expires:  # Evict expired entries lazily on read
                 del self.items[key]
                 return None
             return value
@@ -84,10 +94,11 @@ class _Cache:
 
 
 class RestStockProvider:
+    """Fetches live inventory levels from an external Warehouse Management System (WMS) over HTTP."""
     provider = "rest"
 
     def __init__(self):
-        self.base_url = env("WMS_BASE_URL").rstrip("/")
+        self.base_url = env("WMS_BASE_URL").rstrip("/")  # Strip trailing slash so endpoint joins are clean
         self.api_key = env("WMS_API_KEY")
         self.timeout = float(env("WMS_TIMEOUT_MS", "5000") or 5000) / 1000 or DEFAULT_TIMEOUT_S
         self.cache = _Cache(float(env("WMS_CACHE_TTL_MS", "60000") or 60000) / 1000 or DEFAULT_CACHE_TTL_S)
@@ -95,7 +106,7 @@ class RestStockProvider:
     def _headers(self) -> dict:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"] = f"Bearer {self.api_key}"  # Attach Bearer token when WMS_API_KEY is set
         return headers
 
     def _client(self):
@@ -108,7 +119,7 @@ class RestStockProvider:
 
     def get_stock_levels(self, codes) -> dict:
         self._require_url()
-        codes = sorted(codes)
+        codes = sorted(codes)  # Sort codes so identical sets hit the same cache key
         key = "bulk:" + ",".join(codes)
         cached = self.cache.get(key)
         if cached is not None:
@@ -119,6 +130,7 @@ class RestStockProvider:
             raise RuntimeError(f"WMS API error: {response.status_code} {response.text[:200]}")
         data = response.json()
         result = {}
+        # Support both {"stock": {"CODE": qty}} dict payloads and [{"code": ..., "qty": ...}] list payloads
         if isinstance(data.get("stock"), dict):
             for code, qty in data["stock"].items():
                 result[code.upper()] = float(qty or 0)
@@ -137,12 +149,13 @@ class RestStockProvider:
             return cached
         with self._client() as client:
             response = client.get(f"{self.base_url}/stock/{code.upper()}", headers=self._headers())
-        if response.status_code == 404:
+        if response.status_code == 404:  # Unknown SKU in WMS is treated as 0 stock on hand
             return 0
         if response.status_code >= 400:
             raise RuntimeError(f"WMS API error: {response.status_code} {response.text[:200]}")
         data = response.json()
         qty = 0
+        # Check common WMS quantity field names in priority order
         for field in ("qty", "stock", "quantity"):
             if isinstance(data.get(field), (int, float)):
                 qty = data[field]
@@ -164,6 +177,7 @@ class RestStockProvider:
 
 
 def create_provider(forecasts=None):
+    # Factory: selects "mock" (default deterministic demo) or "rest" (live WMS) from STOCK_PROVIDER
     kind = (env("STOCK_PROVIDER", "mock") or "mock").lower()
     if kind == "rest":
         return RestStockProvider()

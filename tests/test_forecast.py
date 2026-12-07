@@ -1,4 +1,9 @@
-"""Checks the forecast against the original model's predictions (tests/fixtures.json). No database needed."""
+"""Checks the forecast against the original model's predictions (tests/fixtures.json). No database needed.
+
+Purpose: Validates `load_history_csv`, ISO week calculation parity with pandas, and 496 model-parity fixture predictions in `app.forecast`.
+Where used: Executed by pytest (`python -m pytest`) in CI and local development without requiring MySQL.
+Workflow role: Guarantees the pure-Python JSON tree evaluator matches scikit-learn outputs within ±0.05 units.
+"""
 import json
 from pathlib import Path
 

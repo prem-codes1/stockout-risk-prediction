@@ -1,4 +1,10 @@
 'use strict';
+/*
+ * Purpose: Client-side controller for the Stockout Risk Predictor SPA (Dashboard KPIs/table, Product Search autocomplete,
+ *          SVG 12-week demand chart, Gemini AI explanation cards, 2 MB chunked file uploads, and product deletion).
+ * Where used: Loaded by `public/index.html` and served from `/js/index.js`.
+ * Workflow role: Presentation-tier logic that communicates with all FastAPI REST endpoints and mirrors backend risk/reorder formulas.
+ */
 // Browser code for the dashboard and the product search screen.
 
 // ---------- shared state ----------
@@ -127,9 +133,11 @@ function dashboardRows() {
     };
   });
 
+  // Filter by selected risk chip ('all', 'high', 'medium', 'low', or 'nostock')
   if (state.filter === 'nostock') rows = rows.filter((r) => r.risk === null);
   else if (state.filter !== 'all') rows = rows.filter((r) => r.risk === state.filter.toUpperCase());
 
+  // Apply live text filter against both product name and SKU code
   if (state.tableQuery) {
     const q = state.tableQuery.toLowerCase();
     rows = rows.filter((r) => (r.name || '').toLowerCase().includes(q) || r.code.toLowerCase().includes(q));
@@ -146,7 +154,7 @@ function dashboardRows() {
 }
 
 function renderCards() {
-  // Count products with any stock (manual or live)
+  // Count products with any stock (manual or live) so KPI totals reflect live coverage
   const withStock = state.forecasts.filter((f) => hasStock(f.code) || (state.liveStock[f.code] !== undefined && state.liveStock[f.code] !== null));
   const risks = withStock.map((f) => {
     const stock = hasStock(f.code) ? Number(state.stock[f.code]) : Number(state.liveStock[f.code]);
@@ -155,6 +163,7 @@ function renderCards() {
   const high = risks.filter((r) => r === 'HIGH').length;
   const medium = risks.filter((r) => r === 'MEDIUM').length;
 
+  // Update High Risk, Medium Risk, Total Demand, and Model MAE KPI cards
   $('cardHigh').textContent = withStock.length ? high.toLocaleString() : '–';
   $('cardHighSub').textContent = withStock.length
     ? `of ${withStock.length} products with stock data`
@@ -186,6 +195,7 @@ function renderTable() {
     return;
   }
 
+  // Batch DOM row creation in a DocumentFragment so the browser performs only one reflow
   const frag = document.createDocumentFragment();
   for (const r of rows) {
     const tr = document.createElement('tr');
@@ -251,6 +261,7 @@ $('tableSearch').addEventListener('input', (event) => {
 
 async function loadDashboard() {
   try {
+    // Fetch all-product forecasts and model MAE metrics in parallel to minimize initial load time
     const [forecastRes, metricsRes] = await Promise.all([fetch('/forecasts'), fetch('/metrics')]);
     const forecastData = await forecastRes.json();
     state.forecasts = forecastData.forecasts;
@@ -392,10 +403,11 @@ function showError(text) {
 // Forecast range bar: shaded band (forecast ± typical error), forecast marker, your stock line
 function rangeBar(forecast, stock) {
   const m = typicalError();
+  // Confidence band spans [max(0, forecast - MAE), forecast + MAE]
   const low = Math.max(0, forecast - m);
   const high = forecast + m;
-  const max = Math.max(high, stock, 1) * 1.15;
-  const pct = (v) => `${((v / max) * 100).toFixed(2)}%`;
+  const max = Math.max(high, stock, 1) * 1.15;  // 15% headroom so labels never clip on the right
+  const pct = (v) => `${((v / max) * 100).toFixed(2)}%`;  // Normalize value to CSS percentage width/offset
 
   const wrap = el('div', 'range-wrap');
   wrap.append(el('p', 'range-title', `Forecast range: ${fmt(low)} to ${fmt(high)} units`));
@@ -424,11 +436,12 @@ function drawChart(container, weeks, forecast) {
   const W = 600, H = 200, P = 30;
   const values = last.map((w) => w.demand).concat([forecast]);
   const max = Math.max(...values, 1) * 1.15;
+  // Map week index i (0..n) and demand value v onto SVG pixel coordinates with padding P
   const x = (i) => P + (i * (W - 2 * P)) / n;
   const y = (v) => H - P - (v / max) * (H - 2 * P);
   const NS = 'http://www.w3.org/2000/svg';
   const svgEl = (tag, attrs) => {
-    const node = document.createElementNS(NS, tag);
+    const node = document.createElementNS(NS, tag);  // SVG elements require XML namespace, not createElement
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
     return node;
   };
@@ -564,6 +577,7 @@ async function predict() {
     const data = await response.json();
 
     if (response.status === 409 && data.matches) {
+      // Multiple products matched the query: render clickable disambiguation list
       showChoices(data.matches);
     } else if (!response.ok || data.error) {
       showError(data.error || 'The server returned an error. Please try again.');
@@ -869,6 +883,7 @@ function renderWorkflow(opts = {}) {
     wfStatusBadge.textContent = wfState.busyOtherUser ? 'WAITING' : 'IN PROGRESS';
   }
 
+  // Map backend pipeline stage name to 0..5 step index and render step-by-step status badges
   const activeIdx = STAGE_ORDER[wfState.stage] ?? 1;
   const items = WORKFLOW_STEPS.map((step, idx) => {
     const li = document.createElement('li');
@@ -1024,6 +1039,7 @@ const CHUNK_BYTES = 2 * 1024 * 1024; // each piece is sent separately, so no req
 
 function bytesToBase64(bytes) {
   let binary = '';
+  // Process 32 KB slices at a time because String.fromCharCode(...largeArray) overflows the JS call stack
   const step = 0x8000;
   for (let i = 0; i < bytes.length; i += step) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
@@ -1094,6 +1110,7 @@ uploadBtn.addEventListener('click', async () => {
     });
     waitForUploadJob(false);
   } catch (err) {
+    // HTTP 409 means another user's upload/retrain job holds the lock; attach UI tracker to their live job
     if (err.status === 409 && err.data?.busy && err.data?.job) {
       showStatus(uploadStatus, 'Another upload update is in progress, please wait.');
       applyJobToWorkflow(err.data.job, true);

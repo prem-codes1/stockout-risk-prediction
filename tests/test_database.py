@@ -1,4 +1,9 @@
-"""Database checks. They run only when MYSQL_HOST is set in .env."""
+"""Database checks. They run only when MYSQL_HOST is set in .env.
+
+Purpose: Verifies MySQL schema initialization, token-based database search, and product deletion via `app.db` and `app.store`.
+Where used: Executed by pytest (`python -m pytest`) when a live MySQL instance is configured.
+Workflow role: Integration test suite validating database connectivity and CRUD operations.
+"""
 import os
 
 import pytest

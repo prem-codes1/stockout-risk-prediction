@@ -1,4 +1,10 @@
 /* =====================================================================
+   FILE OVERVIEW
+   Purpose: Complete visual theme, responsive layouts, risk badges (HIGH/MEDIUM/LOW), SVG chart styles, and 6-stage upload tracker styling.
+   Where used: Linked by `public/index.html` and served from `/css/index.css`.
+   Workflow role: Provides consistent UI styling across the Dashboard, Product Search, and Add Data SPA views.
+   ===================================================================== */
+/* =====================================================================
    STYLE SETTINGS
    Change the colours here. Every colour in the page comes from this list.
    ===================================================================== */

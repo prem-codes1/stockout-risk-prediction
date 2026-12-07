@@ -1,12 +1,17 @@
-"""Runs the upload and retrain tasks in the background, one at a time, and keeps their progress."""
+"""Runs the upload and retrain tasks in the background, one at a time, and keeps their progress.
+
+Purpose: Provides a thread-locked background job runner that tracks `stage`, `percent`, `elapsed_seconds`, `eta_seconds`, `result`, and `error`.
+Where used: Imported by `app.main` (`/upload`, `/upload/finish`, `/upload/status`, `DELETE /products/{product}`, `/admin/remove-data-after`).
+Workflow role: Prevents concurrent uploads/retrains from corrupting MySQL tables (returning HTTP 409 when busy) and feeds live progress to the UI tracker.
+"""
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
 
-_lock = threading.Lock()
-_state: dict = {"status": "idle"}
-_started_mono: float = 0.0
+_lock = threading.Lock()  # Ensures only one background upload/retrain job runs at a time
+_state: dict = {"status": "idle"}  # Shared job status snapshot polled by GET /upload/status
+_started_mono: float = 0.0  # Monotonic start timestamp for accurate elapsed/ETA calculation
 _on_finish = []  # functions to call after a job succeeds (for example, clearing caches)
 
 
@@ -15,6 +20,7 @@ def _now() -> str:
 
 
 def _estimate_eta(percent: int, elapsed: float) -> int | None:
+    # Linear extrapolation of remaining seconds; skip near 0%/100% where estimates are noisy
     if percent <= 2 or percent >= 100 or elapsed <= 0.5:
         return None
     raw = elapsed * (100 - percent) / percent
@@ -23,7 +29,7 @@ def _estimate_eta(percent: int, elapsed: float) -> int | None:
 
 def status() -> dict:
     with _lock:
-        snap = dict(_state)
+        snap = dict(_state)  # Return a shallow copy so callers never mutate shared state
         if snap.get("status") == "running" and _started_mono > 0:
             elapsed = max(0.0, time.monotonic() - _started_mono)
             snap["elapsed_seconds"] = int(elapsed)

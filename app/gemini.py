@@ -1,4 +1,9 @@
-"""AI explanations for a forecast, using the Gemini REST API (text only)."""
+"""AI explanations for a forecast, using the Gemini REST API (text only).
+
+Purpose: Builds supply-chain prompts, calls Google's Gemini REST API (`gemini-3.5-flash-lite`) in JSON mode, enforces a 30 req/min token-bucket `RateLimiter`, and falls back safely on errors.
+Where used: Imported by `app.main` (`POST /explain`, `GET /gemini/health`) and `tests/test_products_and_stock.py`.
+Workflow role: Adds plain-English demand drivers and risk explanations on top of the numeric ML forecast when the user clicks "Why this forecast?" in Product Search.
+"""
 import json
 import re
 import threading
@@ -16,13 +21,14 @@ class RateLimiter:
     """Token bucket: at most `per_minute` requests per minute."""
 
     def __init__(self, per_minute: int = DEFAULT_RATE_LIMIT):
-        self.capacity = float(per_minute)
-        self.tokens = float(per_minute)
-        self.refill_per_ms = float(per_minute) / 60000
+        self.capacity = float(per_minute)  # Max burst tokens allowed
+        self.tokens = float(per_minute)  # Start with a full bucket
+        self.refill_per_ms = float(per_minute) / 60000  # Continuous refill rate per millisecond
         self.last = time.monotonic() * 1000
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # Thread-safe token accounting across concurrent requests
 
     def _refill(self):
+        # Add tokens proportional to elapsed monotonic milliseconds, capped at bucket capacity
         now = time.monotonic() * 1000
         self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.refill_per_ms)
         self.last = now
@@ -40,6 +46,7 @@ class RateLimiter:
             self._refill()
             if self.tokens >= 1:
                 return 0
+            # Ceiling division in ms until at least 1.0 token is available
             return int((1 - self.tokens) / self.refill_per_ms + 0.999)
 
 
@@ -110,15 +117,18 @@ def fallback_explanation() -> dict:
 def parse_explanation_response(text: str) -> dict:
     """Pull the JSON out of the reply. Falls back to a generic explanation if it can't be read."""
     try:
+        # Extract the first JSON object even if the LLM wraps it in extra prose/markdown
         match = re.search(r"\{[\s\S]*\}", text)
         if not match:
             raise ValueError("No JSON found in response")
         parsed = json.loads(match.group(0))
+        # Ensure all 4 required keys are present and non-empty
         for field in ("summary", "drivers", "risks", "confidence"):
             if not parsed.get(field):
                 raise ValueError(f"Missing field: {field}")
         confidence = str(parsed["confidence"]).upper()
         parsed["confidence"] = confidence if confidence in ("HIGH", "MEDIUM", "LOW") else "MEDIUM"
+        # Cap list lengths (max 3 bullets) and string lengths so UI cards stay compact
         drivers = parsed["drivers"] if isinstance(parsed["drivers"], list) else []
         risks = parsed["risks"] if isinstance(parsed["risks"], list) else []
         parsed["drivers"] = [str(d)[:150] for d in drivers[:3]]
@@ -144,6 +154,7 @@ class GeminiService:
         return bool(self.api_key)
 
     def _call(self, prompt: str) -> str:
+        # Send JSON-mode generation request to Google Gemini REST API
         import httpx
         url = API_URL.format(model=self.model_name)
         with httpx.Client(timeout=30) as client:
@@ -161,11 +172,13 @@ class GeminiService:
         return body["candidates"][0]["content"]["parts"][0]["text"]
 
     def generate_explanation(self, data: dict) -> dict:
+        # Gracefully degrade to statistical fallback when API key is missing, rate-limited, or errors
         if not self.is_configured():
             return {**fallback_explanation(), "generatedAt": _now(), "source": "fallback",
                     "note": "GEMINI_API_KEY not configured"}
         if not self.limiter.try_consume():
             retry = self.limiter.retry_after_ms()
+            # -(-retry // 1000) performs ceiling division to round wait time up to whole seconds
             return {**fallback_explanation(), "generatedAt": _now(), "source": "rate_limited",
                     "note": f"Rate limited. Retry after {-(-retry // 1000)}s", "retryAfterMs": retry}
         try:

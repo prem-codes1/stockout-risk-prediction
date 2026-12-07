@@ -1,4 +1,9 @@
-"""Search, product resolution, mock stock and AI-reply parsing. No database needed."""
+"""Search, product resolution, mock stock and AI-reply parsing. No database needed.
+
+Purpose: Unit-tests two-tier product search (`app.products`), JS-compatible hashing & deterministic stock (`app.stock`), and Gemini JSON/fallback parsing (`app.gemini`).
+Where used: Executed by pytest (`python -m pytest`) without requiring MySQL or external APIs.
+Workflow role: Regression suite protecting search ranking, mock stock determinism, and AI response resilience.
+"""
 from app.gemini import parse_explanation_response
 from app.products import build_index, resolve_product, search_products
 from app.stock import MockStockProvider, js_string_hash
